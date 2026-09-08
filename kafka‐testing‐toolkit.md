@@ -1,4 +1,3 @@
-
 This project is a lightweight TypeScript helper library for Kafka integration tests in Node.js. It focuses on two practical needs:
 
 - spinning up a disposable local Kafka broker in Docker
