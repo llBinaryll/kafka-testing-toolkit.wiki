@@ -1,515 +1,408 @@
-This document captures the current architecture, the gap in the onboarding process, and the target design for a generic UI-driven index onboarding platform.
+# Kafka Testing Toolkit Wiki
 
-I’m turning the onboarding architecture into a concrete internal wiki: scope, current state, generic design, route/API contract, data model, validation rules, and rollout plan.
+This project is a lightweight TypeScript helper library for Kafka integration tests in Node.js. It focuses on two practical needs:
 
-## Index Onboarding Wiki
+- spinning up a disposable local Kafka broker in Docker
+- creating a small test context for publishing and consuming messages
 
-This document captures the current architecture, the gap in the onboarding process, and the target design for a generic UI-driven index onboarding platform.
+The library is intentionally small and does not replace a full Kafka testing framework. It gives you the basic building blocks needed for reliable integration tests while leaving the test runner choice to your application.
 
----
+## Project purpose
 
-## 1. Purpose
+This toolkit is designed for integration tests that need to verify real Kafka behavior without requiring a permanent Kafka cluster. Typical use cases include:
 
-The current system expects every new index to be manually coded into the daily index generation pipeline. This is especially visible in:
-- `utils.py`
-- `dataworks_indices.py`
-- `lambda_function.py`
+- validating producer/consumer flows
+- testing topic creation and message delivery
+- exercising application logic against a real local broker
+- running deterministic tests in CI pipelines
 
-For ICIS, the existing flow depends on hard-coded mappings like:
-- `ICIS_NAME_MAP`
-- `ICIS_SERIES_LIST`
-- `price_type` variants such as High, Mid, and Low
+The package is built around KafkaJS and Docker.
 
-This makes every new index a developer task instead of a configuration task.
+## Package overview
 
-The goal is to move from “add code manually” to “configure metadata in a UI and let the system onboard it.”
+The package exposes two primary APIs:
 
----
+- `startLocalKafka()` — starts a local Kafka broker using Docker
+- `createKafkaTestContext()` — creates a ready-to-use helper object for topic creation, publishing, and consumption
 
-## 2. Current State of the System
+## Installation
 
-### 2.1 Index generation is code-driven
+```bash
+npm install kafka-tesing-toolkit kafkajs
+```
 
-The daily pipeline loads the existing index metadata from the S3 label file and then appends new index definitions as it processes provider-specific logic.
+### Requirements
 
-The key behavior is in:
-- `lambda_function.py`: sequential provider dispatch
-- `utils.py`: code generation and metadata write-back
-- `dataworks_indices.py`: ICIS-specific logic
+- Node.js 20 or newer
+- Docker installed and running locally
+- A KafkaJS-compatible application environment
 
-### 2.2 Metadata is centralized into S3 labels
+## Runtime model
 
-The code writes metadata into:
-- `indices_description.csv`
-- `dim_indices/indices_new.csv`
-- `dim_baselines/baselines.csv`
+The toolkit is intentionally minimal:
 
-This is done in `utils.py`.
+- a Docker container runs Kafka
+- a KafkaJS admin client is connected for topic operations
+- a KafkaJS producer is connected for sending messages
+- a consumer is created on demand for single-message reads
 
-### 2.3 Cache layer builds Athena tables from those CSVs
+## API reference
 
-The cache layer uses Athena table definitions such as:
-- `indices.js`
-- `indices-labels.js`
-- `indices-labels-region-added.js`
+### `startLocalKafka(options?)`
 
-This confirms that the downstream consumption model is already based on metadata + data tables rather than custom code-per-index.
+Source: [src/broker.ts](../src/broker.ts)
 
----
+Starts a local Kafka broker in Docker.
 
-## 3. What “High / Mid / Low” Means
+#### Signature
 
-In this business domain, High, Mid, and Low are not separate products; they are price variants of the same underlying index family.
+```ts
+startLocalKafka(options?: {
+  port?: number;
+  image?: string;
+  name?: string;
+}): Promise<LocalKafkaBroker>
+```
 
-Example:
+#### Parameters
 
-- Base Oil Index – High
-- Base Oil Index – Mid
-- Base Oil Index – Low
+- `port?: number` — Kafka listener port. Defaults to `9092`.
+- `image?: string` — Docker image to use. Defaults to `apache/kafka:4.0.0`.
+- `name?: string` — Docker container name. Defaults to `kafka-test-<timestamp>`.
 
-They differ by:
-- `price_type`
-- same or related external source series
-- same source unit and currency
-- same business meaning, but different value assumptions
+#### Return value
 
-The current code already reflects this in the ICIS mapping logic. The matching is based on:
-- `series_code`
-- `update_frequency`
-- `price_type`
-- `currency_code`
-- `unit`
+Returns an object implementing `LocalKafkaBroker`:
 
-This is visible in `dataworks_indices.py`.
-
-So the onboarding model must support a field called:
-
-- `price_type` with allowed values: `High`, `Mid`, `Low`
-
-This should be part of the metadata contract and validation rules.
-
----
-
-## 4. Core Problem
-
-Today, the onboarding workflow is effectively:
-
-1. Identify a new source index
-2. Hard-code its external series ID and name in Python
-3. Add provider-specific mapping logic
-4. Regenerate the daily pipeline
-5. Push updated labels and data to S3
-6. Trigger cache refresh
-
-This is fragile and not scalable.
-
-The real issue is not index codes; the index codes are already generated automatically through `get_index_code` in `utils.py`.
-
-The issue is that the “business definition” of the index is embedded in code instead of stored as metadata.
-
----
-
-## 5. Target Design: Generic Index Onboarding Platform
-
-### 5.1 Principles
-
-The new model should follow these principles:
-
-- Metadata-driven onboarding
-- Provider-agnostic configuration
-- Validation before publish
-- Automatic code assignment
-- Auditability and rollback
-- Support for High / Mid / Low variants
-- Reusable adapters for each source type
-
-### 5.2 System Components
-
-#### A. Index Management UI
-A frontend screen or admin console with:
-- index name
-- source provider
-- external series ID
-- type: Material / Non-material
-- currency
-- unit
-- frequency
-- price type
-- region / bucket / subbucket
-- status: draft / active / inactive
-- effective date
-
-#### B. Index Metadata Store
-A database table such as:
-- `index_onboarding_config`
-
-Fields should include:
-- `id`
-- `provider`
-- `external_code`
-- `external_name`
-- `nova_code`
-- `display_name`
-- `type`
-- `category`
-- `currency`
-- `unit`
-- `price_type`
-- `frequency`
-- `source_table`
-- `source_field_date`
-- `source_field_value`
-- `is_active`
-- `created_by`
-- `created_at`
-- `updated_at`
-
-#### C. Provider Adapters
-Each source type should implement a common contract:
-
-- `fetch`
-- `normalize`
-- `validate`
-- `map_to_nova_index`
-
-Examples:
-- ICIS adapter
-- Eurostat adapter
-- OANDA adapter
-- Argus adapter
-- Custom CSV upload adapter
-- API adapter
-- S3 file adapter
-
-#### D. Ingestion Orchestrator
-A service that:
-- loads metadata
-- validates source data
-- creates index records
-- writes to S3
-- triggers cache refresh
-- logs errors
-
----
-
-## 6. Proposed Data Model
-
-### 6.1 Index definition
-
-```json
-{
-  "provider": "ICIS",
-  "externalCode": "8004026",
-  "externalName": "Base Oils Group II N500 FOB Asia NE Assessment Spot 2-6 Weeks Full Market Range Weekly (Mid) : USD/tonne",
-  "displayName": "Base Oils Group II N500 FOB Asia NE Assessment Spot 2-6 Weeks Full Market Range Weekly (Mid)",
-  "novaType": "Material",
-  "novaCode": "M_500",
-  "currency": "USD",
-  "unit": "tonne",
-  "frequency": "Weekly",
-  "priceType": "Mid",
-  "region": "GAM",
-  "bucket": "base_oil",
-  "subbucket": "group-II",
-  "isActive": true
+```ts
+interface LocalKafkaBroker {
+  bootstrapServers: string;
+  containerId: string;
+  stop(): Promise<void>;
 }
 ```
 
-### 6.2 Validation rules
+#### Behavior
 
-The system must validate uniqueness using:
+The function launches a Docker container with Kafka configured for a single-node broker setup. It passes several Kafka runtime environment variables, including:
 
-```text
-provider + externalCode + priceType + unit + currency + frequency
+- `KAFKA_NODE_ID=1`
+- `KAFKA_PROCESS_ROLES=broker,controller`
+- `KAFKA_LISTENERS=PLAINTEXT://:9092,CONTROLLER://:9093`
+- `KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://localhost:<port>`
+- `KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER`
+- `KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT`
+- `KAFKA_CONTROLLER_QUORUM_VOTERS=1@localhost:9093`
+- `KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1`
+- `KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1`
+
+These settings are designed for a local single-broker testing environment.
+
+#### Example
+
+```ts
+import { startLocalKafka } from "kafka-tesing-toolkit";
+
+const broker = await startLocalKafka();
+console.log(broker.bootstrapServers); // localhost:9092
+
+// use KafkaJS with broker.bootstrapServers
+await broker.stop();
 ```
 
-If a record already exists, the UI should:
-- show duplicate match
-- block creation
-- propose mapping to the existing index instead
+#### Notes
 
-### 6.3 Allowed values
-
-#### provider
-Examples:
-- ICIS
-- EUROSTAT
-- OANDA
-- ARGUS
-- CUSTOM_CSV
-- API
-
-#### type
-- Material
-- Non-Material
-
-#### priceType
-- High
-- Mid
-- Low
-
-#### frequency
-- Daily
-- Weekly
-- Monthly
-- Quarterly
-- Yearly
-
-#### unit
-- Tonne
-- US gal
-- EUR
-- USD
-- Index
-- Percent
+- This operation depends on Docker being available in the environment.
+- The broker is created with `--rm`, so it will be removed when stopped.
+- `stop()` is implemented as `docker stop <containerId>`.
 
 ---
 
-## 7. Suggested API Design
+### `createKafkaTestContext(kafka, options?)`
 
-This is a proposed API layer, not a current implementation.
+Source: [src/testing.ts](../src/testing.ts)
 
-### 7.1 Create index config
+Creates a helper object for performing common Kafka test operations.
 
-`POST /indices-onboarding`
+#### Signature
 
-Request body:
-```json
-{
-  "provider": "ICIS",
-  "externalCode": "8004026",
-  "externalName": "Base Oils Group II N500 FOB Asia NE Assessment Spot 2-6 Weeks Full Market Range Weekly (Mid) : USD/tonne",
-  "displayName": "Base Oils Group II N500 FOB Asia NE Assessment Spot 2-6 Weeks Full Market Range Weekly (Mid)",
-  "novaType": "Material",
-  "currency": "USD",
-  "unit": "tonne",
-  "frequency": "Weekly",
-  "priceType": "Mid",
-  "region": "GAM",
-  "bucket": "base_oil",
-  "subbucket": "group-II"
+```ts
+createKafkaTestContext(
+  kafka: Kafka,
+  options?: { clientId?: string }
+): Promise<KafkaTestContext>
+```
+
+#### Parameters
+
+- `kafka: Kafka` — A KafkaJS client instance.
+- `options.clientId?: string` — Base identifier used for generated consumer group IDs.
+
+#### Return value
+
+```ts
+interface KafkaTestContext {
+  admin: Admin;
+  producer: Producer;
+  createTopic(topic: string, numPartitions?: number): Promise<void>;
+  publish(topic: string, value: unknown, key?: string): Promise<void>;
+  consume<T>(topic: string, options?: { groupId?: string; timeoutMs?: number }): Promise<T>;
+  close(): Promise<void>;
 }
 ```
 
-Response:
-```json
+#### Methods
+
+##### `createTopic(topic, numPartitions?)`
+
+Creates a Kafka topic using the admin client.
+
+```ts
+await context.createTopic("orders");
+await context.createTopic("orders", 3);
+```
+
+It uses KafkaJS `admin.createTopics()` with `waitForLeaders: true`.
+
+##### `publish(topic, value, key?)`
+
+Publishes a single message to a topic.
+
+- `value` is serialized as JSON when it is not a string
+- `key` is optional
+- the message is sent via the producer instance
+
+```ts
+await context.publish("orders", { id: 42, status: "created" });
+await context.publish("orders", "hello world", "event-key");
+```
+
+##### `consume<T>(topic, options?)`
+
+Reads the next message from a topic.
+
+```ts
+const message = await context.consume<{ id: number }>("orders");
+```
+
+###### Options
+
+```ts
 {
-  "id": "idx_123",
-  "novaCode": "M_501",
-  "status": "draft"
+  groupId?: string;
+  timeoutMs?: number;
 }
 ```
 
-### 7.2 Preview source data
+- `groupId` — custom consumer group identifier
+- `timeoutMs` — maximum wait time before failing; defaults to `10_000`
 
-`POST /indices-onboarding/preview`
+Behavior details:
 
-Used to:
-- fetch data from source
-- validate mapping
-- show sample rows
-- check transformations
+- a consumer is created per call
+- it subscribes to the topic beginning from the start of the topic (`fromBeginning: true`)
+- it waits for one message and resolves it
+- if JSON parsing succeeds, the message is returned as an object; otherwise it falls back to a string
+- after the message is received, the consumer is stopped
+- a timeout throws an error if no message arrives in time
 
-### 7.3 Publish / onboard
+##### `close()`
 
-`POST /indices-onboarding/{id}/publish`
+Disconnects the producer and admin clients.
 
-Used to:
-- generate code if missing
-- write metadata
-- generate data file
-- trigger pipeline
-- update labels
-
-### 7.4 List existing index configs
-
-`GET /indices-onboarding`
-
-### 7.5 Search by provider or name
-
-`GET /indices-onboarding?provider=ICIS&status=active`
+```ts
+await context.close();
+```
 
 ---
 
-## 8. Validation Flow
+## Complete usage example
 
-The validation process should happen before index publication.
+### Launching a local broker and using the test context
 
-### Validation checklist
+```ts
+import { Kafka } from "kafkajs";
+import { createKafkaTestContext, startLocalKafka } from "kafka-tesing-toolkit";
 
-- source code exists
-- external series is resolvable
-- date column is valid
-- value column is numeric
-- unit matches expected format
-- currency matches configured value
-- frequency matches source
-- price type is allowed
-- no duplicate combination
-- code assignment is unique
-- region/bucket is valid
-- transformation logic is valid
+const broker = await startLocalKafka();
 
-If any fail:
-- return validation errors
-- block publish
-- include sample failed rows
+const kafka = new Kafka({
+  clientId: "my-test-suite",
+  brokers: [broker.bootstrapServers],
+});
 
----
+const context = await createKafkaTestContext(kafka, { clientId: "my-test-suite" });
 
-## 9. Business Rules
+await context.createTopic("orders");
+await context.publish("orders", { id: 42, status: "created" });
 
-### 9.1 Material vs Non-material
-The current system already distinguishes:
-- `Material` => `M_`
-- `Non-material` => `N_`
+const message = await context.consume<{ id: number; status: string }>("orders");
+console.log(message);
 
-This is visible in `README.md` and `utils.py`.
+await context.close();
+await broker.stop();
+```
 
-### 9.2 Price variants
-A source series can produce multiple variants:
-- High
-- Mid
-- Low
+## How this toolkit works internally
 
-The system should not collapse them into a single row.
+### Broker startup
 
-### 9.3 Duplicate handling
-If the same business index exists with same provider + code + variant:
-- do not create another row
-- update existing metadata if allowed
-- require admin override if historical data exists
+The Docker startup is implemented in [src/broker.ts](../src/broker.ts). It runs the following shell command shape:
 
----
+```bash
+docker run --detach --rm --name <name> -p <port>:9092 ... apache/kafka:4.0.0
+```
 
-## 10. Migration Strategy
+The script then returns an object with:
 
-### Phase 1: Replace hard-coded ICIS mappings
-Move current ICIS mapping data from Python constants into a managed configuration table.
+- a `bootstrapServers` string like `localhost:9092`
+- the Docker container ID
+- a `stop()` method to terminate it
 
-This is the easiest first win because the code already understands the pattern.
+### Test context creation
 
-### Phase 2: Add generic onboarding UI
-Use the UI to configure:
-- external name
-- provider
-- series code
-- frequency
-- price type
-- unit and currency
+The helper in [src/testing.ts](../src/testing.ts) does the following:
 
-### Phase 3: Add provider adapters
-Add common adapters for:
-- ICIS
-- Eurostat
-- Exchange rates
-- Argus
-- custom CSV
+1. creates a KafkaJS admin client
+2. creates a KafkaJS producer
+3. connects both
+4. returns convenience methods for common test actions
 
-### Phase 4: Add approval and audit
-Require:
-- preview
-- validation
-- approver
-- publish confirmation
-- rollback support
+The consumer is created inside the `consume()` method so each call gets its own dedicated consumer instance and group ID.
 
-### Phase 5: Add scheduled refresh
-Allow:
-- daily update
-- weekly refresh
-- monthly refresh
-- manual publish
+## Thread-safety and isolation notes
 
----
+This toolkit is designed for tests, not long-lived production usage. The most important behavior to know is:
 
-## 11. Example Workflow
+- each `consume()` call creates a new consumer
+- the default group ID is generated from the provided `clientId` plus a timestamp
+- the consumer subscribes with `fromBeginning: true`, which means it may read historical messages from the topic if present
+- `consume()` resolves only on the first message received and then stops the consumer
 
-1. User opens onboarding screen
-2. Selects provider: ICIS
-3. Enters external series code: `8004026`
-4. Selects `Type`: Material
-5. Selects `Price Type`: Mid
-6. Chooses `Unit`: tonne
-7. Chooses `Currency`: USD
-8. Chooses `Frequency`: Weekly
-9. Reviews preview data
-10. Validates uniqueness
-11. Clicks Publish
-12. Backend assigns `M_501`
-13. Writes metadata to the index config table
-14. Writes data to S3
-15. Updates labels file
-16. Triggers cache-data refresh
-17. Athena table reflects the new index
+This makes it useful for deterministic one-message integration tests, but not for advanced streaming or long-lived consumer workflows.
 
----
+## Typical test patterns
 
-## 12. Recommended Governance
+### Single-message publish/consume flow
 
-The onboarding platform should have:
+```ts
+const kafka = new Kafka({ clientId: "test", brokers: ["localhost:9092"] });
+const ctx = await createKafkaTestContext(kafka);
 
-- admin-only creation rights
-- role-based approval
-- audit trail of changes
-- preview before publish
-- “deactivate and reactivate” instead of delete
-- rollback if data fails quality checks
+await ctx.createTopic("events");
+await ctx.publish("events", { kind: "payment" });
+const event = await ctx.consume<{ kind: string }>("events");
 
----
+await ctx.close();
+```
 
-## 13. Risks and Mitigations
+### Custom timeout
 
-### Risk: duplicate code assignment
-Mitigation:
-- central code allocator or sequence table
-- lock per prefix type
+```ts
+const value = await ctx.consume<{ ok: boolean }>("queue", {
+  timeoutMs: 30000,
+});
+```
 
-### Risk: inconsistent data across variants
-Mitigation:
-- enforce uniqueness by provider + series + price type + unit + currency + frequency
+### Custom group ID
 
-### Risk: drift from manual code
-Mitigation:
-- keep the generic metadata as the source of truth
-- reduce direct Python constant changes
+```ts
+const value = await ctx.consume<{ ok: boolean }>("queue", {
+  groupId: "my-test-group",
+});
+```
 
-### Risk: new provider requires custom logic
-Mitigation:
-- keep provider adapters isolated and reusable
-- define a standard adapter interface
+## Error handling
 
----
+### Docker availability
 
-## 14. Final Recommendation
+If Docker is not installed or not running, `startLocalKafka()` will fail with a Docker execution error.
 
-The right end state is:
+### No message received
 
-- no manual coding for each new index
-- metadata-driven onboarding
-- provider adapter framework
-- UI-based configuration and validation
-- automatic generation of NOVA index code
-- support for High / Mid / Low as standard price variants
+If `consume()` does not get a message before the timeout expires, it rejects with:
 
-This is practical with the current architecture because the system already has:
-- metadata tables
-- S3 label publishing
-- Athena cache generation
-- trigger flow to refresh tables
+```txt
+Timed out waiting for a message on topic "<topic>"
+```
 
-The main change is to move the data that is presently hard-coded in `utils.py` into a config database and onboarding workflow.
+### Topic creation issues
 
----
+If the broker is not ready or Kafka is still initializing, `createTopic()` may fail until the broker becomes available.
 
-## 15. Short summary
+## Best practices
 
-If I had to summarize the solution in one line:
+- use a unique broker name or port per test run when running multiple tests in parallel
+- always call `close()` on the test context when finished
+- always call `stop()` on the local broker when done
+- keep each test independent by creating dedicated topics when needed
+- prefer small, explicit payloads for easier inspection in logs
 
-“Turn onboarding from a code change into a metadata configuration + validation + publish workflow, with High/Mid/Low modeled as first-class price variants.”
+## Limitations
 
-If you want, I can turn this into:
-1. a more formal product spec,
-2. a backend API spec,
-3. a DB schema design,
-4. or a React/admin UI wireframe.
+This package does not attempt to provide:
+
+- production-grade Kafka cluster orchestration
+- advanced offset management
+- replay or batch consumption helpers
+- transactional processing utilities
+- multiple-broker clustering support
+
+It is intended for local, test-focused Kafka scenarios.
+
+## Example test runner usage
+
+### Node's built-in test runner
+
+```ts
+import test from "node:test";
+import { Kafka } from "kafkajs";
+import { createKafkaTestContext, startLocalKafka } from "kafka-tesing-toolkit";
+
+test("publish/consume works", async () => {
+  const broker = await startLocalKafka();
+  const kafka = new Kafka({ clientId: "node-test", brokers: [broker.bootstrapServers] });
+  const context = await createKafkaTestContext(kafka);
+
+  await context.createTopic("orders");
+  await context.publish("orders", { id: 1 });
+  const message = await context.consume<{ id: number }>("orders");
+
+  console.log(message);
+  await context.close();
+  await broker.stop();
+});
+```
+
+## Package metadata
+
+The current package configuration shows:
+
+- package name: `kafka-tesing-toolkit`
+- module type: `"module"`
+- Node engine requirement: `>=20`
+- dependency: `kafkajs`
+
+Note: the package name includes the spelling `tesing` rather than `testing`.
+
+## Files in this project
+
+- [README.md](../README.md) — quick-start guide and package summary
+- [src/index.ts](../src/index.ts) — public exports
+- [src/broker.ts](../src/broker.ts) — Docker broker startup logic
+- [src/testing.ts](../src/testing.ts) — Kafka test context helpers
+
+## License
+
+This project is distributed under the MIT License.
+
+## Summary
+
+This library is a compact and practical toolkit for Kafka integration tests. It gives you the minimum set of features needed to:
+
+- launch a temporary local Kafka broker
+- create topics
+- publish messages
+- consume a single message to assert behavior
+
+For simple test workflows, it is a useful and low-overhead option. For larger or more advanced Kafka scenarios, you would typically expand it with custom consumer logic or a more elaborate test harness.
