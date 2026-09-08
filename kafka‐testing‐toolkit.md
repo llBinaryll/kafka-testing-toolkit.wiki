@@ -1,4 +1,3 @@
-# Kafka Testing Toolkit Wiki
 
 This project is a lightweight TypeScript helper library for Kafka integration tests in Node.js. It focuses on two practical needs:
 
